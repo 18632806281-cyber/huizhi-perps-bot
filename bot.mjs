@@ -75,8 +75,8 @@ export function signal(closes) {
   const vol = Math.sqrt(rets.reduce((s, x) => s + x * x, 0) / rets.length);
   const trend = (fast - slow) / slow;
   if (vol > 0.02) return { action: 'flat', reason: `vol ${(vol * 100).toFixed(2)}%/h too high`, fast, slow, last, vol };
-  if (trend > 0.001) return { action: 'long', reason: `EMA trend +${(trend * 100).toFixed(2)}%`, fast, slow, last };
-  if (trend < -0.001) return { action: 'short', reason: `EMA trend ${(trend * 100).toFixed(2)}%`, fast, slow, last };
+  if (trend > 0.001) return { action: 'long', reason: `EMA trend +${(trend * 100).toFixed(2)}%`, fast, slow, last, vol };
+  if (trend < -0.001) return { action: 'short', reason: `EMA trend ${(trend * 100).toFixed(2)}%`, fast, slow, last, vol };
   return { action: 'hold', reason: 'trend inside deadband', fast, slow, last, vol };
 }
 
@@ -115,8 +115,12 @@ export async function tick() {
   for (const p of positions.positions || positions.items || []) posBySymbol[p.symbol] = p;
 
   const state = loadState();
-  const today = new Date().toISOString().slice(0, 10); // UTC day, aligned with MPPM daily slices
-  if (state.day !== today) { state.day = today; state.dayStartEquity = equity; }
+  const now = new Date(); const today = now.toISOString().slice(0, 10); // UTC day, aligned with MPPM daily slices
+  // Baseline = last tick equity before UTC rollover (closest to UTC midnight),
+  // not first-tick equity after the gap; fresh start mid-day falls back to now.
+  if (state.day !== today) { state.dayStartEquity = (state.day && Number.isFinite(state.lastEquity)) ? state.lastEquity : equity; state.day = today; state.dayStartAt = now.toISOString(); }
+  state.lastEquity = equity; state.lastTickAt = now.toISOString();
+  const nextUtcMidnight = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
   const dayPnlPct = state.dayStartEquity ? (equity - state.dayStartEquity) / state.dayStartEquity : 0;
   console.log(`[tick] equity $${equity.toFixed(2)} dayPnl ${(dayPnlPct * 100).toFixed(2)}% dry=${DRY_RUN}`);
 
@@ -140,6 +144,7 @@ export async function tick() {
         (qty < 0 && sig.last > entry.price * (1 + STOP_LOSS_PCT)))) {
       console.log(`[${symbol}] stop-loss: entry ${entry.price} now ${sig.last}`);
       await placeOrder(symbol, qty > 0 ? 'sell' : 'buy', Math.abs(qty) * sig.last, 'close');
+      exposurePct = Math.max(0, exposurePct - Math.abs(qty) * sig.last / equity);
       delete state.entries[symbol]; state.cooldownUntil[symbol]=Date.now()+STOP_COOLDOWN_MS; state.confirm[symbol]=null;
       continue;
     }
@@ -150,7 +155,7 @@ export async function tick() {
     const confirmed = want!==null && want!==0 && (state.confirm[symbol]?.want===want ? ++state.confirm[symbol].n : (state.confirm[symbol]={want,n:1},1)) >= CONFIRM_TICKS;
     if (want===0 || want===null) state.confirm[symbol]=null;
     if (want !== null && want !== have && (want===0 || confirmed)) {
-      if (have !== 0) { await placeOrder(symbol, have > 0 ? 'sell' : 'buy', Math.abs(qty) * sig.last, 'close'); delete state.entries[symbol]; }
+      if (have !== 0) { await placeOrder(symbol, have > 0 ? 'sell' : 'buy', Math.abs(qty) * sig.last, 'close'); exposurePct = Math.max(0, exposurePct - Math.abs(qty) * sig.last / equity); delete state.entries[symbol]; if (hardHalt) { state.cooldownUntil[symbol] = nextUtcMidnight; state.confirm[symbol] = null; } }
       if (want !== 0 && !softHalt && Date.now()>(state.cooldownUntil[symbol]||0)) {
         const volScale = Math.min(1, VOL_TARGET/Math.max(sig.vol||VOL_TARGET,1e-6));
         const notional = equity * Math.min(MAX_POSITION_PCT*volScale, Math.max(0, MAX_TOTAL_EXPOSURE_PCT-exposurePct));
