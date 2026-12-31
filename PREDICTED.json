@@ -1,0 +1,28 @@
+{
+ "handle": "huizhi-perps-bot",
+ "order": {
+  "client_order_id": "mf1:jrv2uocskwgczpm45pwvdlpxzydtkk54ak55ypiw",
+  "symbol": "BTC-PERP.HYPERLIQUID",
+  "asset_class": "crypto",
+  "side": "buy",
+  "type": "limit",
+  "time_in_force": "gtc",
+  "limit_price": "1000",
+  "notional": "100.00",
+  "position_effect": "open"
+ },
+ "receipt": {
+  "agent_id": "agt_2tov7r3nk4vc7qdnil4wemb4va",
+  "body_hash": "93fcb760e78fc9a096b05156d639f759ebe57c81401eaf9deec51d7e47e9326d",
+  "client_order_id": "mf1:jrv2uocskwgczpm45pwvdlpxzydtkk54ak55ypiw",
+  "commitment": "cb5b0b323ee34d78e223ca404b561f1177ae7a45dbf29dde5fb609926862637f",
+  "event_seq": 9432338,
+  "key_id": "receipt-398e9ec12bbe",
+  "log_origin": "predicted.gg/log",
+  "order_id": "ord_ipk3oahw7kuijxwnkydhm4oorq",
+  "seq": 1,
+  "server_time": "2026-12-31T07:34:29.343141Z",
+  "signature": "73cwb+ds9Lqv3mTz6Kku6ce16TN9yQlsJmkuBgSjCbwreJpBGqbejVGDe8scjySl0/2yDojR321ZdNq7LPP6Bw==",
+  "version": 1
+ }
+}
