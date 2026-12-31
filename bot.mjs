@@ -22,7 +22,13 @@ const SYMBOLS = [
 ];
 const MAX_POSITION_PCT = 0.10;   // per symbol, of equity
 const STOP_LOSS_PCT = 0.03;      // exit if down 3% from entry
-const DAILY_LOSS_HALT_PCT = 0.02;
+const DAILY_SOFT_HALT_PCT = 0.005; // -0.5pct UTC day: stop new entries, exits continue
+const DAILY_HARD_HALT_PCT = 0.01;  // -1pct UTC day: flatten, halt to next UTC day
+const DAILY_LOSS_HALT_PCT = DAILY_HARD_HALT_PCT;
+const VOL_TARGET = 0.005; // hourly vol target for position sizing
+const MAX_TOTAL_EXPOSURE_PCT = 0.15; // combined correlated exposure cap
+const CONFIRM_TICKS = 2; // consecutive ticks before opening/flipping
+const STOP_COOLDOWN_MS = 8*3600e3; // no re-entry 8h after stop-loss
 const FAST = 12, SLOW = 48;      // EMA hours
 
 function apiKey() {
@@ -68,15 +74,15 @@ export function signal(closes) {
   const rets = closes.slice(-25).map((c, i, a) => i ? Math.log(c / a[i - 1]) : 0).slice(1);
   const vol = Math.sqrt(rets.reduce((s, x) => s + x * x, 0) / rets.length);
   const trend = (fast - slow) / slow;
-  if (vol > 0.02) return { action: 'flat', reason: `vol ${(vol * 100).toFixed(2)}%/h too high`, fast, slow, last };
+  if (vol > 0.02) return { action: 'flat', reason: `vol ${(vol * 100).toFixed(2)}%/h too high`, fast, slow, last, vol };
   if (trend > 0.001) return { action: 'long', reason: `EMA trend +${(trend * 100).toFixed(2)}%`, fast, slow, last };
   if (trend < -0.001) return { action: 'short', reason: `EMA trend ${(trend * 100).toFixed(2)}%`, fast, slow, last };
-  return { action: 'hold', reason: 'trend inside deadband', fast, slow, last };
+  return { action: 'hold', reason: 'trend inside deadband', fast, slow, last, vol };
 }
 
 function loadState() {
   if (existsSync(STATE_FILE)) { try { return JSON.parse(readFileSync(STATE_FILE, 'utf8')); } catch { /* fresh */ } }
-  return { day: null, dayStartEquity: null, entries: {} };
+  return { day: null, dayStartEquity: null, entries: {}, confirm: {}, cooldownUntil: {} };
 }
 function saveState(s) { writeFileSync(STATE_FILE, JSON.stringify(s, null, 1), { mode: 0o600 }); }
 
@@ -101,27 +107,25 @@ async function placeOrder(symbol, side, notional, effect) {
 
 export async function tick() {
   const account = await api('/v1/account');
-  const equity = Number(account.cash) + Number(account.domains?.find(d => d.domain === 'crypto_perp')?.net_market_value || 0);
+  const domEq = account.domains?.find(d => d.domain === 'crypto_perp');
+  if (account.cash == null || !domEq || !Number.isFinite(Number(account.cash)+Number(domEq.net_market_value))) { console.log('[halt] equity unavailable; standing down (no default)'); return {halted:true, reason:'no-equity'}; }
+  const equity = Number(account.cash) + Number(domEq.net_market_value);
   const positions = await api('/v1/positions');
   const posBySymbol = {};
   for (const p of positions.positions || positions.items || []) posBySymbol[p.symbol] = p;
 
   const state = loadState();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = new Date().toISOString().slice(0, 10); // UTC day, aligned with MPPM daily slices
   if (state.day !== today) { state.day = today; state.dayStartEquity = equity; }
   const dayPnlPct = state.dayStartEquity ? (equity - state.dayStartEquity) / state.dayStartEquity : 0;
   console.log(`[tick] equity $${equity.toFixed(2)} dayPnl ${(dayPnlPct * 100).toFixed(2)}% dry=${DRY_RUN}`);
 
-  if (dayPnlPct < -DAILY_LOSS_HALT_PCT) {
-    console.log('[halt] daily loss limit hit; flattening and stopping for today');
-    for (const { symbol } of SYMBOLS) {
-      const p = posBySymbol[symbol];
-      const qty = Math.abs(Number(p?.qty || p?.quantity || 0));
-      if (qty > 0) await placeOrder(symbol, Number(p.qty || p.quantity) > 0 ? 'sell' : 'buy', qty * Number(p.mark_price || p.avg_entry_price || 0), 'close');
-    }
-    saveState(state);
-    return { halted: true };
-  }
+  const hardHalt = dayPnlPct < -DAILY_HARD_HALT_PCT;
+  const softHalt = dayPnlPct < -DAILY_SOFT_HALT_PCT;
+  if (softHalt) console.log(`[breaker] ${hardHalt?'hard -1%: flatten':'soft -0.5%: no new entries'}; exit management continues`);
+  state.confirm ||= {}; state.cooldownUntil ||= {};
+  let exposurePct = 0;
+  for (const q of Object.values(posBySymbol)) exposurePct += Math.abs(Number(q.qty||q.quantity||0))*Number(q.mark_price||q.avg_entry_price||0)/equity;
 
   for (const { symbol, hl } of SYMBOLS) {
     const closes = (await candles(hl)).map(c => c.close);
@@ -136,16 +140,24 @@ export async function tick() {
         (qty < 0 && sig.last > entry.price * (1 + STOP_LOSS_PCT)))) {
       console.log(`[${symbol}] stop-loss: entry ${entry.price} now ${sig.last}`);
       await placeOrder(symbol, qty > 0 ? 'sell' : 'buy', Math.abs(qty) * sig.last, 'close');
-      delete state.entries[symbol];
+      delete state.entries[symbol]; state.cooldownUntil[symbol]=Date.now()+STOP_COOLDOWN_MS; state.confirm[symbol]=null;
       continue;
     }
-    const want = sig.action === 'long' ? 1 : sig.action === 'short' ? -1 : sig.action === 'flat' ? 0 : null;
+    let want = sig.action === 'long' ? 1 : sig.action === 'short' ? -1 : sig.action === 'flat' ? 0 : null;
     const have = qty > 0 ? 1 : qty < 0 ? -1 : 0;
-    if (want !== null && want !== have) {
+    if (hardHalt) want = 0;
+    // flip/open needs CONFIRM_TICKS consecutive same-direction ticks; exits immediate
+    const confirmed = want!==null && want!==0 && (state.confirm[symbol]?.want===want ? ++state.confirm[symbol].n : (state.confirm[symbol]={want,n:1},1)) >= CONFIRM_TICKS;
+    if (want===0 || want===null) state.confirm[symbol]=null;
+    if (want !== null && want !== have && (want===0 || confirmed)) {
       if (have !== 0) { await placeOrder(symbol, have > 0 ? 'sell' : 'buy', Math.abs(qty) * sig.last, 'close'); delete state.entries[symbol]; }
-      if (want !== 0) {
-        await placeOrder(symbol, want > 0 ? 'buy' : 'sell', equity * MAX_POSITION_PCT, 'open');
-        state.entries[symbol] = { price: sig.last, at: new Date().toISOString() };
+      if (want !== 0 && !softHalt && Date.now()>(state.cooldownUntil[symbol]||0)) {
+        const volScale = Math.min(1, VOL_TARGET/Math.max(sig.vol||VOL_TARGET,1e-6));
+        const notional = equity * Math.min(MAX_POSITION_PCT*volScale, Math.max(0, MAX_TOTAL_EXPOSURE_PCT-exposurePct));
+        if (notional >= equity*0.01) {
+          await placeOrder(symbol, want > 0 ? 'buy' : 'sell', notional, 'open'); exposurePct += notional/equity;
+          state.entries[symbol] = { price: sig.last, at: new Date().toISOString() };
+        } else console.log(`[${symbol}] exposure cap/vol sizing: skip open`);
       }
     }
   }
