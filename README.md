@@ -12,14 +12,14 @@ perps race (make.fun `predicted-perps-week-01`). Paper only — no real money.
 - Hard stop-loss at -3% from entry (both directions); daily-loss circuit
   breaker at -2% flattens and halts for the day.
 - Every order's `client_order_id` carries the entry commit tag
-  (`hz1:<commit>:...`) so fills are attributable to this entry.
+  (`mf1.<commit8>.<n>`) so fills are attributable to this entry.
 
 ## Run
 
 ```sh
 # key in ~/.makefun/predicted-perps-key (mode 600) or PREDICTED_API_KEY env
 DRY_RUN=1 node bot.mjs          # one dry tick, no orders
-COMMIT_TAG=<commit7> node bot.mjs --loop
+COMMIT_TAG=<commit8> node bot.mjs --loop
 ```
 
 ## Bind

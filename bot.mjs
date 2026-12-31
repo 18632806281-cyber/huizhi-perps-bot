@@ -87,14 +87,16 @@ function loadState() {
 function saveState(s) { writeFileSync(STATE_FILE, JSON.stringify(s, null, 1), { mode: 0o600 }); }
 
 let orderSeq = 0;
-function clientOrderId(symbol, side) {
-  // Tag carries the entry commit marker; pattern ^[A-Za-z0-9._:\-]{1,64}$
-  return `hz1:${COMMIT_TAG}:${symbol.split('-')[0]}:${side}:${Date.now().toString(36)}${(orderSeq++).toString(36)}`.slice(0, 64);
+function clientOrderId() {
+  // make.fun tagged-fill marker: mf1.<commit8>.<n> exactly; n is a
+  // millisecond timestamp plus a per-process sequence, unique across ticks.
+  const commit8 = String(COMMIT_TAG).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8) || 'dev';
+  return `mf1.${commit8}.${Date.now()}${String(orderSeq++).padStart(3, '0')}`;
 }
 
 async function placeOrder(symbol, side, notional, effect) {
   const body = {
-    client_order_id: clientOrderId(symbol, side),
+    client_order_id: clientOrderId(),
     symbol, asset_class: 'crypto', side, type: 'market', time_in_force: 'day',
     notional: notional.toFixed(2), position_effect: effect,
   };
