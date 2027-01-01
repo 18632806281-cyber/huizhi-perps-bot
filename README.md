@@ -40,3 +40,13 @@ combined correlated exposure cap, 2-tick entry/flip confirmation, 8h
 stop-loss cooldown. Missing equity = stand down (no 100000 default).
 Prediction bot additionally: prob cap 0.88, higher liquidity/volume/spread
 gates, min days-to-end, same-theme cap.
+
+## Update 2027-01-01 (position rotation)
+Every 6 hours, if the EMA signal still agrees with an existing position
+and no breaker/cooldown is active, the bot closes ~1% of equity of that
+position and immediately reopens the same size and direction (net
+exposure unchanged, entry/stop-loss reference unchanged). Rotation is
+capped at 6 rounds, requires position notional at least 2% of equity,
+and stops after 2027-01-02T23:00Z. All risk rules unchanged (tiered
+UTC-day breaker, 3% stop-loss, 8h stop cooldown, exposure caps).
+Race deadline: 2027-01-03 07:48 +08 (2027-01-02T23:48Z).

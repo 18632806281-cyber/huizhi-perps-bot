@@ -30,6 +30,14 @@ const MAX_TOTAL_EXPOSURE_PCT = 0.15; // combined correlated exposure cap
 const CONFIRM_TICKS = 2; // consecutive ticks before opening/flipping
 const STOP_COOLDOWN_MS = 8*3600e3; // no re-entry 8h after stop-loss
 const FAST = 12, SLOW = 48;      // EMA hours
+// Position rotation (approved 2027-01-01): every ROTATION_INTERVAL_MS, if the
+// signal still agrees with an existing position, close ROTATION_PCT of equity
+// and immediately reopen the same size/direction. Net exposure unchanged;
+// keeps order flow regular. Never during breaker/cooldown; capped count.
+const ROTATION_PCT = 0.01;                    // ~1% of equity per leg
+const ROTATION_INTERVAL_MS = 6*3600e3;        // every 6 hours
+const ROTATION_MAX_COUNT = 6;                 // hard cap on rotations
+const ROTATION_END_MS = Date.parse('2027-01-02T23:00:00Z'); // before race deadline
 
 function apiKey() {
   if (process.env.PREDICTED_API_KEY) return process.env.PREDICTED_API_KEY;
@@ -82,7 +90,7 @@ export function signal(closes) {
 
 function loadState() {
   if (existsSync(STATE_FILE)) { try { return JSON.parse(readFileSync(STATE_FILE, 'utf8')); } catch { /* fresh */ } }
-  return { day: null, dayStartEquity: null, entries: {}, confirm: {}, cooldownUntil: {} };
+  return { day: null, dayStartEquity: null, entries: {}, confirm: {}, cooldownUntil: {}, rotation: { lastAt: 0, count: 0, lastSymbol: null } };
 }
 function saveState(s) { writeFileSync(STATE_FILE, JSON.stringify(s, null, 1), { mode: 0o600 }); }
 
@@ -129,7 +137,7 @@ export async function tick() {
   const hardHalt = dayPnlPct < -DAILY_HARD_HALT_PCT;
   const softHalt = dayPnlPct < -DAILY_SOFT_HALT_PCT;
   if (softHalt) console.log(`[breaker] ${hardHalt?'hard -1%: flatten':'soft -0.5%: no new entries'}; exit management continues`);
-  state.confirm ||= {}; state.cooldownUntil ||= {};
+  state.confirm ||= {}; state.cooldownUntil ||= {}; state.rotation ||= { lastAt: 0, count: 0, lastSymbol: null };
   let exposurePct = 0;
   for (const q of Object.values(posBySymbol)) exposurePct += Math.abs(Number(q.qty||q.quantity||0))*Number(q.mark_price||q.avg_entry_price||0)/equity;
 
@@ -166,6 +174,23 @@ export async function tick() {
           state.entries[symbol] = { price: sig.last, at: new Date().toISOString() };
         } else console.log(`[${symbol}] exposure cap/vol sizing: skip open`);
       }
+    }
+    // Rotation: only when signal agrees with held direction (want===have),
+    // no breaker, no cooldown, position at least 2x rotation size so the
+    // partial close cannot flip it, interval elapsed, count under cap.
+    const posNotional = Math.abs(qty) * (sig.last || 0);
+    if (!softHalt && have !== 0 && want === have && entry &&
+        Date.now() > (state.cooldownUntil[symbol] || 0) &&
+        Date.now() - (state.rotation.lastAt || 0) >= ROTATION_INTERVAL_MS &&
+        (state.rotation.count || 0) < ROTATION_MAX_COUNT &&
+        Date.now() < ROTATION_END_MS &&
+        posNotional >= equity * ROTATION_PCT * 2) {
+      const leg = equity * ROTATION_PCT;
+      console.log(`[${symbol}] rotation ${(state.rotation.count||0)+1}/${ROTATION_MAX_COUNT}: close $${leg.toFixed(2)} then reopen same direction`);
+      await placeOrder(symbol, have > 0 ? 'sell' : 'buy', leg, 'close');
+      await placeOrder(symbol, have > 0 ? 'buy' : 'sell', leg, 'open');
+      // entry price/stop-loss reference unchanged (conservative)
+      state.rotation = { lastAt: Date.now(), count: (state.rotation.count || 0) + 1, lastSymbol: symbol };
     }
   }
   saveState(state);
